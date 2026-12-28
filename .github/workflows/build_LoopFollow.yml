@@ -1,105 +1,94 @@
 name: 4. Build LoopFollow
 run-name: Build LoopFollow (${{ github.ref_name }})
+
 on:
   workflow_dispatch:
   schedule:
     # Check for updates every Sunday
-    #   Later logic builds if there are updates or if it is the 2nd Sunday of the month
-    - cron: "17 10 * * 0" # Sunday at UTC 10:17
+    - cron: "17 10 * * 0"
 
-env:  
+env:
   GH_PAT: ${{ secrets.GH_PAT }}
+  GH_TOKEN: ${{ secrets.GH_PAT }}
+  TEAMID: ${{ secrets.TEAMID }}
+  FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+  FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+  FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+  MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
   UPSTREAM_REPO: loopandlearn/LoopFollow
-  UPSTREAM_BRANCH: ${{ github.ref_name }} # branch on upstream repository to sync from (replace with specific branch name if needed)
-  TARGET_BRANCH: ${{ github.ref_name }} # target branch on fork to be kept in sync
+  UPSTREAM_BRANCH: ${{ github.ref_name }}
+  TARGET_BRANCH: ${{ github.ref_name }}
   FASTLANE_SKIP_UPDATE_CHECK: true
 
 jobs:
-  # use a single runner for these sequential steps
-  check_status:
-    runs-on: ubuntu-26.04
-    name: Check status to decide whether to build
+  build:
+    name: Sync, certificates and build
+    runs-on: xcode-27
     permissions:
+      actions: write
       contents: write
-    outputs:
-      NEW_COMMITS: ${{ steps.sync.outputs.has_new_commits }}
-      IS_SECOND_IN_MONTH: ${{ steps.date-check.outputs.is_second_instance }}
 
-    # Check GH_PAT, sync repository, check day in month
     steps:
-
-      - name: Access
-        id: workflow-permission
+      - name: Validate access token
+        id: access
         run: |
-          # Validate Access Token
-          
-          # Ensure that gh exit codes are handled when output is piped.
-          set -o pipefail
-          
-          # Define patterns to validate the access token (GH_PAT) and distinguish between classic and fine-grained tokens.
-          GH_PAT_CLASSIC_PATTERN='^ghp_[a-zA-Z0-9]{36}$'
-          GH_PAT_FINE_GRAINED_PATTERN='^github_pat_[a-zA-Z0-9]{22}_[a-zA-Z0-9]{59}$'
-          
-          # Validate Access Token (GH_PAT)
           if [ -z "$GH_PAT" ]; then
-            failed=true
-            echo "::error::The GH_PAT secret is unset or empty. Set it and try again."
-          else
-            if [[ $GH_PAT =~ $GH_PAT_CLASSIC_PATTERN ]]; then
-              provides_scopes=true
-              echo "The GH_PAT secret is a structurally valid classic token."
-            elif [[ $GH_PAT =~ $GH_PAT_FINE_GRAINED_PATTERN ]]; then
-              echo "The GH_PAT secret is a structurally valid fine-grained token."
-            else
-              unknown_format=true
-              echo "The GH_PAT secret does not have a known token format."
-            fi
-            
-            # Attempt to capture the x-oauth-scopes scopes of the token.
-            if ! scopes=$(curl -sS -f -I -H "Authorization: token $GH_PAT" https://api.github.com | { grep -i '^x-oauth-scopes:' || true; } | cut -d ' ' -f2- | tr -d '\r'); then
-              failed=true
-              if [ $unknown_format ]; then
-                echo "::error::Unable to connect to GitHub using the GH_PAT secret. Verify that it is set correctly (including the 'ghp_' or 'github_pat_' prefix) and try again."
-              else
-                echo "::error::Unable to connect to GitHub using the GH_PAT secret. Verify that the token exists and has not expired at https://github.com/settings/tokens. If necessary, regenerate or create a new token (and update the secret), then try again."
-              fi
-            elif [[ $scopes =~ workflow ]]; then
-              echo "The GH_PAT secret has repo and workflow permissions."
-              echo "has_permission=true" >> $GITHUB_OUTPUT
-            elif [[ $scopes =~ repo ]]; then
-              echo "The GH_PAT secret has repo (but not workflow) permissions."
-            elif [ $provides_scopes ]; then
-              failed=true
-              if [ -z "$scopes" ]; then
-                echo "The GH_PAT secret is valid and can be used to connect to GitHub, but it does not provide any permission scopes."
-              else
-                echo "The GH_PAT secret is valid and can be used to connect to GitHub, but it only provides the following permission scopes: $scopes"
-              fi
-              echo "::error::The GH_PAT secret is lacking at least the 'repo' permission scope required to access the Match-Secrets repository. Update the token permissions at https://github.com/settings/tokens (to include the 'repo' and 'workflow' scopes) and try again."
-            else
-              echo "The GH_PAT secret is valid and can be used to connect to GitHub, but it does not provide inspectable scopes. Assuming that the 'repo' and 'workflow' permission scopes required to access the Match-Secrets repository and perform automations are present."
-              echo "has_permission=true" >> $GITHUB_OUTPUT
-            fi
-          fi
-          
-          # Exit unsuccessfully if secret validation failed.
-          if [ $failed ]; then
+            echo "::error::The GH_PAT secret is unset or empty."
             exit 2
           fi
 
-      - name: Checkout target repo
-        if: |
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          (vars.SCHEDULED_BUILD != 'false' || vars.SCHEDULED_SYNC != 'false')
+          set -o pipefail
+          if ! scopes=$(curl -sS -f -I -H "Authorization: token $GH_PAT" https://api.github.com | \
+            { grep -i '^x-oauth-scopes:' || true; } | cut -d ' ' -f2- | tr -d '\r'); then
+            echo "::error::Unable to connect to GitHub using the GH_PAT secret."
+            exit 2
+          fi
+
+          if [[ "$scopes" =~ workflow ]]; then
+            echo "The GH_PAT secret has repo and workflow permissions."
+          elif [[ "$scopes" =~ repo ]]; then
+            echo "The GH_PAT secret has repo permissions."
+          else
+            echo "The GH_PAT secret does not expose scopes; assuming the required permissions are present."
+          fi
+
+      - name: Checkout target repository
         uses: actions/checkout@v5
         with:
           token: ${{ secrets.GH_PAT }}
 
-      # This syncs any target branch to upstream branch of the same name
+      - name: Validate configuration and Match-Secrets repository
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          missing=""
+          for secret_name in TEAMID FASTLANE_KEY_ID FASTLANE_ISSUER_ID FASTLANE_KEY MATCH_PASSWORD; do
+            if [ -z "$(printenv "$secret_name")" ]; then
+              missing="$missing $secret_name"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required secrets:$missing"
+            exit 2
+          fi
+
+          if [ "${#TEAMID}" -ne 10 ] || ! [[ "$TEAMID" =~ ^[A-Z0-9]+$ ]]; then
+            echo "::error::TEAMID must contain exactly 10 uppercase letters or numbers."
+            exit 2
+          fi
+
+          if ! visibility=$(gh repo view "${{ github.repository_owner }}/Match-Secrets" --json visibility 2>/dev/null | jq -r '.visibility | ascii_downcase'); then
+            echo "Creating private Match-Secrets repository..."
+            gh repo create "${{ github.repository_owner }}/Match-Secrets" --private
+          elif [ "$visibility" = "public" ]; then
+            echo "::error::The Match-Secrets repository must be private."
+            exit 2
+          fi
+
       - name: Sync upstream changes
-        if: | # do not run the upstream sync action on the upstream repository
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          vars.SCHEDULED_SYNC != 'false' && github.repository_owner != 'loopandlearn'
+        if: |
+          vars.SCHEDULED_SYNC != 'false' &&
+          github.repository_owner != 'loopandlearn'
         id: sync
         uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.2
         with:
@@ -109,108 +98,48 @@ jobs:
           upstream_sync_branch: ${{ env.UPSTREAM_BRANCH }}
           upstream_sync_repo: ${{ env.UPSTREAM_REPO }}
 
-      # Display a sample message based on the sync output var 'has_new_commits'
-      - name: New commits found
-        if: |
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          vars.SCHEDULED_SYNC != 'false' && steps.sync.outputs.has_new_commits == 'true'
-        run: echo "New commits were found to sync."
-
-      - name: No new commits
-        if: |
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          vars.SCHEDULED_SYNC != 'false' && steps.sync.outputs.has_new_commits == 'false'
-        run: echo "There were no new commits."
-
-      - name: Show value of 'has_new_commits'
-        if: steps.workflow-permission.outputs.has_permission == 'true' && vars.SCHEDULED_SYNC != 'false'
+      - name: Determine whether to build
+        id: build-plan
         run: |
-          echo ${{ steps.sync.outputs.has_new_commits }}
-          echo "NEW_COMMITS=${{ steps.sync.outputs.has_new_commits }}" >> $GITHUB_OUTPUT
-
-      - name: Show scheduled build configuration message
-        if: steps.workflow-permission.outputs.has_permission != 'true'
-        run: |
-          echo "### :calendar: Scheduled Sync and Build Disabled :mobile_phone_off:" >> $GITHUB_STEP_SUMMARY
-          echo "You have not yet configured the scheduled sync and build for ${{ github.event.repository.name }}'s browser build." >> $GITHUB_STEP_SUMMARY
-          echo "Synchronizing your fork of <code>${{ github.event.repository.name }}</code> with the upstream repository <code>${{ env.UPSTREAM_REPO }}</code> will be skipped." >> $GITHUB_STEP_SUMMARY
-          echo "If you want to enable automatic builds and updates for your ${{ github.event.repository.name }}, please follow the instructions \
-              under the following path <code>${{ github.event.repository.name }}/fastlane/testflight.md</code>." >> $GITHUB_STEP_SUMMARY
-
-      # Set a logic flag if this is the second instance of this day-of-week in this month
-      - name: Check if this is the second time this day-of-week happens this month
-        id: date-check
-        run: |
-          DAY_OF_MONTH=$(date +%-d)
           WEEK_OF_MONTH=$(( ($(date +%-d) - 1) / 7 + 1 ))
-          if [[ $WEEK_OF_MONTH -eq 2 ]]; then
-            echo "is_second_instance=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_second_instance=false" >> "$GITHUB_OUTPUT"
+          IS_SECOND_INSTANCE=false
+          if [[ "$WEEK_OF_MONTH" -eq 2 ]]; then
+            IS_SECOND_INSTANCE=true
           fi
 
-  # When a scheduled run finds nothing new to build, cancel the run so it shows
-  # as "cancelled" instead of "success" — a green check should always mean a
-  # new build was made.
-  cancel_when_no_build:
-    needs: check_status
-    name: Cancel run when there is nothing to build
-    runs-on: ubuntu-26.04
-    permissions:
-      actions: write
-    if: |
-      github.event_name == 'schedule' &&
-        !(vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') &&
-        !(vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true')
-    steps:
-      - name: Cancel the run
+          BUILD_DUE=false
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]] ||
+             [[ "${{ vars.SCHEDULED_BUILD }}" != "false" && "$IS_SECOND_INSTANCE" == "true" ]] ||
+             [[ "${{ vars.SCHEDULED_SYNC }}" != "false" && "${{ steps.sync.outputs.has_new_commits }}" == "true" ]]; then
+            BUILD_DUE=true
+          fi
+
+          echo "is_second_instance=$IS_SECOND_INSTANCE" >> "$GITHUB_OUTPUT"
+          echo "build_due=$BUILD_DUE" >> "$GITHUB_OUTPUT"
+
+      - name: Cancel run when there is nothing to build
+        if: github.event_name == 'schedule' && steps.build-plan.outputs.build_due != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "Repository is up to date and no monthly build is due — cancelling this run so it is not reported as a successful build." >> "$GITHUB_STEP_SUMMARY"
-          gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
-          # Keep the job alive until the cancellation lands, so the run ends as
-          # "cancelled" rather than completing successfully first.
+          echo "Repository is up to date and no monthly build is due." >> "$GITHUB_STEP_SUMMARY"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
           sleep 300
 
-  # Checks if Distribution certificate is present and valid, optionally nukes and
-  # creates new certs if the repository variable ENABLE_NUKE_CERTS == 'true'
-  # only run if a build is planned
-  check_certs:
-      needs: [check_status]
-      name: Check certificates
-      uses: ./.github/workflows/create_certs.yml
-      secrets: inherit
-      if: |
-        github.event_name == 'workflow_dispatch' ||
-          (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-          (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
-
-  # Builds the app
-  build:
-    name: Build
-    needs: [check_certs, check_status]
-    runs-on: xcode-27
-    permissions:
-      contents: write
-    if:
-      | # builds with manual start; if scheduled: once a month or when new commits are found
-      github.event_name == 'workflow_dispatch' ||
-        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
-    steps:
       - name: Select Xcode version
+        if: steps.build-plan.outputs.build_due == 'true'
         run: "sudo xcode-select --switch /Applications/Xcode_27.0.app/Contents/Developer"
 
-      - name: Checkout Repo for building
+      - name: Checkout repository for building
+        if: steps.build-plan.outputs.build_due == 'true'
         uses: actions/checkout@v5
         with:
           token: ${{ secrets.GH_PAT }}
           submodules: recursive
           ref: ${{ env.TARGET_BRANCH }}
 
-      # Patch Fastlane Match to not print tables
-      - name: Patch Match Tables
+      - name: Patch Match tables
+        if: steps.build-plan.outputs.build_due == 'true'
         run: |
           TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
           if [ -f "$TABLE_PRINTER_PATH" ]; then
@@ -220,39 +149,79 @@ jobs:
             exit 1
           fi
 
-      # Install project dependencies
-      - name: Install Project Dependencies
+      - name: Install project dependencies
+        if: steps.build-plan.outputs.build_due == 'true'
         run: bundle install
 
-      # Sync the GitHub runner clock with the Windows time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
+      - name: Check and create or update certificates
+        id: certs
+        if: steps.build-plan.outputs.build_due == 'true'
+        run: |
+          if bundle exec fastlane certs; then
+            echo "certs_failed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "certs_failed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check whether certificates need renewal
+        id: cert-status
+        if: steps.build-plan.outputs.build_due == 'true'
+        run: |
+          bundle exec fastlane check_and_renew_certificates
+
+          CERT_STATUS=false
+          CERT_STATUS_FILE="${{ github.workspace }}/fastlane/new_certificate_needed.txt"
+          if [ -f "$CERT_STATUS_FILE" ]; then
+            CERT_STATUS=$(cat "$CERT_STATUS_FILE" | tr -d '\n' | tr -d '\r')
+          fi
+          echo "new_certificate_needed=$CERT_STATUS" >> "$GITHUB_OUTPUT"
+
+          ENABLE_NUKE_CERTS=$(echo "${{ vars.ENABLE_NUKE_CERTS }}" | tr '[:upper:]' '[:lower:]')
+          FORCE_NUKE_CERTS=$(echo "${{ vars.FORCE_NUKE_CERTS }}" | tr '[:upper:]' '[:lower:]')
+
+          if [ "$CERT_STATUS" != "true" ] && [ "$ENABLE_NUKE_CERTS" != "true" ] && [ "$FORCE_NUKE_CERTS" != "true" ]; then
+            echo "::notice::Automated renewal of certificates is disabled because ENABLE_NUKE_CERTS is not true."
+          fi
+          if [ "$CERT_STATUS" = "true" ] && [ "$ENABLE_NUKE_CERTS" != "true" ] && [ "$FORCE_NUKE_CERTS" != "true" ]; then
+            echo "::error::No valid distribution certificate found and automated renewal is disabled."
+            exit 1
+          fi
+          if [ "${{ steps.certs.outputs.certs_failed }}" = "true" ] &&
+             [ "$CERT_STATUS" != "true" ] &&
+             [ "$FORCE_NUKE_CERTS" != "true" ]; then
+            echo "::error::Fastlane Match could not use the Distribution certificate."
+            exit 1
+          fi
+
+          NUKE_REQUESTED=false
+          if [ "$FORCE_NUKE_CERTS" = "true" ] ||
+             [ "$CERT_STATUS" = "true" ] && [ "$ENABLE_NUKE_CERTS" = "true" ]; then
+            NUKE_REQUESTED=true
+          fi
+          echo "nuke_requested=$NUKE_REQUESTED" >> "$GITHUB_OUTPUT"
+
+      - name: Nuke and recreate certificates
+        if: steps.build-plan.outputs.build_due == 'true' && steps.cert-status.outputs.nuke_requested == 'true'
+        run: |
+          set -e
+          bundle exec fastlane nuke_certs
+          bundle exec fastlane certs
+          echo "::warning::All Distribution certificates and TestFlight profiles have been revoked and recreated."
+
       - name: Sync clock
+        if: steps.build-plan.outputs.build_due == 'true'
         run: sudo sntp -sS time.windows.com
 
-      # Build signed IPA file
-      - name: Fastlane Build & Archive
+      - name: Fastlane build and archive
+        if: steps.build-plan.outputs.build_due == 'true'
         run: bundle exec fastlane build_LoopFollow
-        env:
-          TEAMID: ${{ secrets.TEAMID }}
-          GH_PAT: ${{ secrets.GH_PAT }}
-          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
-          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
-          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
 
-      # Upload to TestFlight
-      - name: Fastlane upload to TestFlight
+      - name: Upload to TestFlight
+        if: steps.build-plan.outputs.build_due == 'true'
         run: bundle exec fastlane release
-        env:
-          TEAMID: ${{ secrets.TEAMID }}
-          GH_PAT: ${{ secrets.GH_PAT }}
-          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
-          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
-          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
 
-      # Upload Build artifacts
-      - name: Upload build log, IPA and Symbol artifacts
-        if: always()
+      - name: Upload build log, IPA and symbol artifacts
+        if: always() && steps.build-plan.outputs.build_due == 'true'
         uses: actions/upload-artifact@v6
         with:
           name: build-artifacts
